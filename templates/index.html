@@ -1,0 +1,95 @@
+<!doctype html>
+<html lang="fa" dir="rtl">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#525252">
+  <title>K1 Sync | انتقال فایل</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+</head>
+<body data-pin-required="{{ 'true' if pin_required else 'false' }}" data-local-url="{{ local_url }}" data-base-path="{{ base_path }}">
+  <header class="topbar">
+    <a class="brand" href="{{ url_for('transfer.index') }}" aria-label="صفحهٔ اصلی K1 Sync">
+      <span class="brand-mark">K</span>
+      <span>K1 <b>Sync</b></span>
+    </a>
+    <div class="connection"><span class="online-dot"></span>فقط در شبکهٔ محلی</div>
+  </header>
+
+  <main class="page">
+    <section class="intro">
+      <div>
+        <p class="eyebrow">انتقال آسان، بی‌واسطه</p>
+        <h1>فایل‌هایت را <span>سریع</span> جابه‌جا کن.</h1>
+        <p class="lead">گوشی و کامپیوتر را به یک Wi-Fi وصل کن؛ انتخاب چند فایل و ارسال هم‌زمان آزاد است.</p>
+      </div>
+      <aside class="connect-card">
+        <img src="{{ url_for('transfer.qr_code') }}" alt="کد QR اتصال به K1 Sync" width="116" height="116">
+        <div>
+          <strong>با گوشی اسکن کن</strong>
+          <code>{{ local_url }}</code>
+          <button type="button" class="text-button" id="copy-address">کپی آدرس</button>
+        </div>
+      </aside>
+    </section>
+
+    <section class="transfer-grid">
+      <section class="panel send-panel" aria-labelledby="send-heading">
+        <div class="panel-heading">
+          <div class="step">۱</div>
+          <div>
+            <h2 id="send-heading">ارسال فایل به کامپیوتر</h2>
+            <p>فایل‌ها را از گوشی یا کامپیوتر انتخاب کن.</p>
+          </div>
+        </div>
+        <label class="drop-area" id="drop-area">
+          <input id="file-input" type="file" multiple>
+          <span class="upload-icon" aria-hidden="true">↑</span>
+          <strong>فایل‌ها را انتخاب یا اینجا رها کن</strong>
+          <span>انتخاب هم‌زمان چند فایل پشتیبانی می‌شود</span>
+          <span class="choose-button">انتخاب فایل‌ها</span>
+        </label>
+        <div class="selected-files" id="selected-files" hidden></div>
+        <div class="progress-wrap" id="progress-wrap" hidden>
+          <div class="progress-label"><span id="progress-text">در حال ارسال...</span><span id="progress-value">۰٪</span></div>
+          <progress id="progress-bar" max="100" value="0"></progress>
+        </div>
+        <div class="upload-actions">
+          <button type="button" class="button button-primary" id="send-button" disabled>ارسال فایل‌ها</button>
+          <button type="button" class="button button-quiet" id="cancel-button" hidden>لغو ارسال</button>
+        </div>
+        <p class="feedback" id="upload-feedback" role="status" aria-live="polite"></p>
+      </section>
+
+      <section class="panel files-panel" aria-labelledby="files-heading">
+        <div class="panel-heading files-heading">
+          <div class="step step-accent">۲</div>
+          <div>
+            <h2 id="files-heading">فایل‌های آمادهٔ دریافت</h2>
+            <p>از هر دستگاهی فایل را باز یا دریافت کن.</p>
+          </div>
+          <button type="button" class="icon-button" id="refresh-files" aria-label="به‌روزرسانی فهرست">↻</button>
+        </div>
+        <div class="files-list" id="files-list">
+          <div class="empty-state">هنوز فایلی اینجا نیست.</div>
+        </div>
+        <p class="folder-note">فایل‌ها در پوشهٔ <code>download</code> کنار برنامه ذخیره می‌شوند.</p>
+      </section>
+    </section>
+
+    <footer class="developer-credit">Developer K1.Adili</footer>
+  </main>
+  <div class="toast" id="toast" role="status" aria-live="polite"></div>
+  <div class="pin-overlay" id="pin-overlay" hidden>
+    <form class="pin-card" id="pin-form">
+      <span class="brand-mark">K</span>
+      <h2>کد دسترسی</h2>
+      <p>برای ادامه، PIN تنظیم‌شده روی کامپیوتر را وارد کن.</p>
+      <input id="pin-input" type="password" inputmode="numeric" autocomplete="current-password" aria-label="کد دسترسی">
+      <button class="button button-primary" type="submit">ورود</button>
+      <p class="feedback" id="pin-feedback" role="status"></p>
+    </form>
+  </div>
+  <script src="{{ url_for('static', filename='app.js') }}" defer></script>
+</body>
+</html>
