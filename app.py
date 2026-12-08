@@ -1,11 +1,15 @@
 import hmac
 import ipaddress
 import io
+import json
 import os
+import re
 import secrets
 import socket
+import string
 import sys
 import threading
+import time
 import webbrowser
 from pathlib import Path
 
@@ -23,6 +27,11 @@ from flask import (
     url_for,
 )
 from werkzeug.serving import make_server
+
+
+UPLOAD_CHUNK_SIZE = 1024 * 1024
+UPLOAD_RETENTION_SECONDS = 24 * 60 * 60
+UPLOAD_ID_PATTERN = re.compile(r"[0-9a-f]{32}\Z")
 
 
 def _resource_dir() -> Path:
@@ -94,6 +103,19 @@ def _available_name(directory: Path, original_name: str) -> Path:
     return candidate
 
 
+def _write_upload_state(path: Path, state: dict) -> None:
+    temporary_path = path.with_suffix(".tmp")
+    temporary_path.write_text(json.dumps(state), encoding="utf-8")
+    os.replace(temporary_path, path)
+
+
+def _upload_response(state: dict, offset: int):
+    result = {"offset": offset, "complete": state["complete"]}
+    if state["complete"]:
+        result["saved"] = state["saved_name"]
+    return jsonify(result)
+
+
 def create_app(download_dir=None, access_pin=None, access_path=None):
     resources = _resource_dir()
     app = Flask(
@@ -106,7 +128,11 @@ def create_app(download_dir=None, access_pin=None, access_path=None):
     app.config["ACCESS_PIN"] = (
         os.environ.get("K1_TRANSFER_PIN", "") if access_pin is None else access_pin
     )
-    app.config["ACCESS_PATH"] = access_path or secrets.token_urlsafe(32)
+    app.config["ACCESS_PATH"] = access_path or "".join(
+        secrets.choice(string.ascii_letters + string.digits) for _ in range(5)
+    )
+    app.config["UPLOAD_CHUNK_SIZE"] = UPLOAD_CHUNK_SIZE
+    app.config["UPLOAD_LOCK"] = threading.Lock()
     app.config["MAX_CONTENT_LENGTH"] = None
     app.config["MAX_FORM_PARTS"] = None
     app.config["SESSION_COOKIE_HTTPONLY"] = True
@@ -141,6 +167,7 @@ def create_app(download_dir=None, access_pin=None, access_path=None):
         return render_template(
             "index.html",
             pin_required=bool(app.config["ACCESS_PIN"]),
+            upload_chunk_size=app.config["UPLOAD_CHUNK_SIZE"],
             local_url="http://{}:8585/{}".format(
                 _local_ip(), app.config["ACCESS_PATH"]
             ),
@@ -191,6 +218,161 @@ def create_app(download_dir=None, access_pin=None, access_path=None):
             upload.save(destination)
             saved.append(destination.name)
         return jsonify({"saved": saved})
+
+    @transfer.post("/api/uploads")
+    def start_upload():
+        payload = request.get_json(silent=True)
+        if not isinstance(payload, dict):
+            return jsonify({"error": "مشخصات فایل نامعتبر است."}), 400
+
+        upload_id = payload.get("id")
+        filename = payload.get("name")
+        size = payload.get("size")
+        if not isinstance(upload_id, str) or not UPLOAD_ID_PATTERN.fullmatch(upload_id):
+            return jsonify({"error": "شناسهٔ ارسال نامعتبر است."}), 400
+        if not isinstance(filename, str) or not filename:
+            return jsonify({"error": "نام فایل نامعتبر است."}), 400
+        if isinstance(size, bool) or not isinstance(size, int) or size < 0:
+            return jsonify({"error": "حجم فایل نامعتبر است."}), 400
+
+        uploads_dir = app.config["DOWNLOAD_DIR"] / ".uploads"
+        uploads_dir.mkdir(parents=True, exist_ok=True)
+        state_path = uploads_dir / "{}.json".format(upload_id)
+        part_path = uploads_dir / "{}.part".format(upload_id)
+
+        with app.config["UPLOAD_LOCK"]:
+            cutoff = time.time() - UPLOAD_RETENTION_SECONDS
+            for old_state_path in uploads_dir.glob("*.json"):
+                if old_state_path.stat().st_mtime >= cutoff:
+                    continue
+                old_upload_id = old_state_path.stem
+                if not UPLOAD_ID_PATTERN.fullmatch(old_upload_id):
+                    continue
+                old_state = json.loads(old_state_path.read_text(encoding="utf-8"))
+                old_part_path = uploads_dir / "{}.part".format(old_upload_id)
+                if not old_state.get("complete") and old_part_path.exists():
+                    old_part_path.unlink()
+                old_state_path.unlink()
+
+            if state_path.exists():
+                state = json.loads(state_path.read_text(encoding="utf-8"))
+                if state["name"] != filename or state["size"] != size:
+                    return jsonify({"error": "مشخصات این شناسه با ارسال قبلی سازگار نیست."}), 409
+            else:
+                state = {
+                    "name": filename,
+                    "size": size,
+                    "complete": False,
+                }
+                _write_upload_state(state_path, state)
+
+            if state["complete"]:
+                return _upload_response(state, state["size"])
+
+            if not part_path.exists() and state.get("saved_name"):
+                completed_path = app.config["DOWNLOAD_DIR"] / state["saved_name"]
+                if (
+                    completed_path.is_file()
+                    and completed_path.stat().st_size == state["size"]
+                ):
+                    state["complete"] = True
+                    _write_upload_state(state_path, state)
+                    return _upload_response(state, state["size"])
+
+            offset = part_path.stat().st_size if part_path.exists() else 0
+            if offset > state["size"]:
+                return jsonify({"error": "دادهٔ موقت این ارسال نامعتبر است."}), 409
+            _write_upload_state(state_path, state)
+            return _upload_response(state, offset)
+
+    @transfer.get("/api/uploads/<upload_id>/status")
+    def upload_status(upload_id):
+        if not UPLOAD_ID_PATTERN.fullmatch(upload_id):
+            return jsonify({"error": "شناسهٔ ارسال نامعتبر است."}), 400
+
+        uploads_dir = app.config["DOWNLOAD_DIR"] / ".uploads"
+        state_path = uploads_dir / "{}.json".format(upload_id)
+        part_path = uploads_dir / "{}.part".format(upload_id)
+        with app.config["UPLOAD_LOCK"]:
+            if not state_path.exists():
+                return jsonify({"error": "ارسال موقت پیدا نشد."}), 404
+            state = json.loads(state_path.read_text(encoding="utf-8"))
+
+            if not state["complete"] and not part_path.exists() and state.get("saved_name"):
+                completed_path = app.config["DOWNLOAD_DIR"] / state["saved_name"]
+                if (
+                    completed_path.is_file()
+                    and completed_path.stat().st_size == state["size"]
+                ):
+                    state["complete"] = True
+                    _write_upload_state(state_path, state)
+
+            offset = (
+                state["size"]
+                if state["complete"]
+                else part_path.stat().st_size if part_path.exists() else 0
+            )
+            if offset > state["size"]:
+                return jsonify({"error": "دادهٔ موقت این ارسال نامعتبر است."}), 409
+            _write_upload_state(state_path, state)
+            return _upload_response(state, offset)
+
+    @transfer.post("/api/uploads/<upload_id>/chunk")
+    def upload_chunk(upload_id):
+        if not UPLOAD_ID_PATTERN.fullmatch(upload_id):
+            return jsonify({"error": "شناسهٔ ارسال نامعتبر است."}), 400
+        try:
+            offset = int(request.args.get("offset", ""))
+        except ValueError:
+            return jsonify({"error": "موقعیت بخش نامعتبر است."}), 400
+        if offset < 0:
+            return jsonify({"error": "موقعیت بخش نامعتبر است."}), 400
+
+        chunk_size = app.config["UPLOAD_CHUNK_SIZE"]
+        if request.content_length is not None and request.content_length > chunk_size:
+            return jsonify({"error": "حجم بخش ارسالی بیش از حد مجاز است."}), 413
+        chunk = request.stream.read(chunk_size + 1)
+        if len(chunk) > chunk_size:
+            return jsonify({"error": "حجم بخش ارسالی بیش از حد مجاز است."}), 413
+
+        uploads_dir = app.config["DOWNLOAD_DIR"] / ".uploads"
+        state_path = uploads_dir / "{}.json".format(upload_id)
+        part_path = uploads_dir / "{}.part".format(upload_id)
+        with app.config["UPLOAD_LOCK"]:
+            if not state_path.exists():
+                return jsonify({"error": "ارسال را ابتدا آغاز کنید."}), 404
+            state = json.loads(state_path.read_text(encoding="utf-8"))
+            if state["complete"]:
+                return _upload_response(state, state["size"])
+
+            current_offset = part_path.stat().st_size if part_path.exists() else 0
+            if offset != current_offset:
+                return jsonify(
+                    {
+                        "error": "موقعیت ارسال تغییر کرده است.",
+                        "offset": current_offset,
+                    }
+                ), 409
+            if offset + len(chunk) > state["size"]:
+                return jsonify({"error": "دادهٔ ارسالی از حجم فایل بیشتر است."}), 400
+            if not chunk and offset < state["size"]:
+                return jsonify({"error": "بخش ارسالی خالی است."}), 400
+
+            with part_path.open("ab") as partial_file:
+                partial_file.write(chunk)
+            current_offset += len(chunk)
+
+            if current_offset == state["size"]:
+                destination = _available_name(
+                    app.config["DOWNLOAD_DIR"], state["name"]
+                )
+                state["saved_name"] = destination.name
+                _write_upload_state(state_path, state)
+                os.replace(part_path, destination)
+                state["complete"] = True
+
+            _write_upload_state(state_path, state)
+            return _upload_response(state, current_offset)
 
     @transfer.get("/download/<path:filename>")
     def download_file(filename):
